@@ -167,6 +167,7 @@ async fn main() -> anyhow::Result<()> {
         })?;
 
         let connect_timeout = config.connect_timeout_duration();
+        let read_idle_timeout = config.read_idle_timeout_duration();
 
         update_global_config(config)?;
 
@@ -176,7 +177,8 @@ async fn main() -> anyhow::Result<()> {
             exit(0);
         }
 
-        let mut handles = rpc::multi_server::init_connections(servers, connect_timeout).await;
+        let mut handles =
+            rpc::multi_server::init_connections(servers, connect_timeout, read_idle_timeout).await;
 
         // 启动进程数低频采集 ticker（默认 5s），从 dynamic tick(1s)解耦，
         // 避免 /proc 全量遍历拖慢动态监控热路径。ticker 内部 OnceLock 保证只启动一次。

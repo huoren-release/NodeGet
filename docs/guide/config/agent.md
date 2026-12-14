@@ -28,6 +28,12 @@ agent_uuid = "auto_gen"
 # 连接超时时间（毫秒），默认 1000
 connect_timeout_ms = 1000
 
+# WebSocket 读空闲超时（毫秒），默认 90000（90 秒）；设为 0 关闭该检测
+# 连续这么久收不到任何入站帧时，Agent 先主动发 Ping 探测，10 秒内仍无任何入站帧
+# 才判定连接已被中间设备（Cloudflare 等）静默丢弃并自动重连；
+# 用于修复「进程在跑、上行仍在发、下行早已中断却永不重连」的僵死连接
+read_idle_timeout_ms = 90000
+
 # 终端 Shell，Linux/macOS 下默认 `/bin/bash`（不存在时 fallback 至 `sh`），Windows 下默认 `cmd.exe`
 terminal_shell = "bash"
 

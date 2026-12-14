@@ -22,6 +22,8 @@ pub const DEFAULT_DYNAMIC_SUMMARY_REPORT_INTERVAL_MS: u64 = 1000;
 pub const DEFAULT_STATIC_REPORT_INTERVAL_MS: u64 = 300_000;
 /// 默认 WebSocket 连接超时（毫秒），1 秒
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 1000;
+/// 默认 WebSocket 读空闲超时（毫秒），90 秒。连续这么久收不到任何入站帧即判定连接僵死
+pub const DEFAULT_READ_IDLE_TIMEOUT_MS: u64 = 90_000;
 /// 默认执行命令输出最大字符数
 pub const DEFAULT_EXEC_MAX_CHARACTER: usize = 10_000;
 /// 默认 IP 地址获取服务提供商
@@ -48,6 +50,12 @@ pub struct AgentConfig {
 
     /// WebSocket 连接超时时间（毫秒）
     pub connect_timeout_ms: Option<u64>,
+
+    /// WebSocket 读空闲超时时间（毫秒），默认 90000（90 秒）；配置为 0 表示禁用该检测
+    ///
+    /// 中间设备（Cloudflare 等）可能在不发 FIN/RST 的情况下静默丢弃长连接：此时上行写入
+    /// 仍"成功"（只进内核缓冲区），读侧却永远静默，不检测就永远不重连。
+    pub read_idle_timeout_ms: Option<u64>,
 
     /// 执行命令输出的最大字符数限制
     pub exec_max_character: Option<usize>,
@@ -195,6 +203,16 @@ impl AgentConfig {
             self.connect_timeout_ms
                 .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS),
         )
+    }
+
+    /// 获取 WebSocket 读空闲超时；未配置时为默认 90 秒，配置为 0 表示禁用（返回 None）。
+    #[must_use]
+    pub const fn read_idle_timeout_duration(&self) -> Option<Duration> {
+        match self.read_idle_timeout_ms {
+            None => Some(Duration::from_millis(DEFAULT_READ_IDLE_TIMEOUT_MS)),
+            Some(0) => None,
+            Some(ms) => Some(Duration::from_millis(ms)),
+        }
     }
 
     /// 获取执行命令最大字符数，未配置时使用默认值（10000）。
@@ -479,6 +497,41 @@ agent_uuid = "550e8400-e29b-41d4-a716-446655440000"
         assert_eq!(
             config.connect_timeout_duration(),
             Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS)
+        );
+    }
+
+    #[test]
+    fn agent_config_read_idle_timeout_default() {
+        let toml_str = r#"
+agent_uuid = "550e8400-e29b-41d4-a716-446655440000"
+"#;
+        let config: AgentConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(
+            config.read_idle_timeout_duration(),
+            Some(Duration::from_millis(DEFAULT_READ_IDLE_TIMEOUT_MS))
+        );
+    }
+
+    #[test]
+    fn agent_config_read_idle_timeout_zero_disables() {
+        let toml_str = r#"
+agent_uuid = "550e8400-e29b-41d4-a716-446655440000"
+read_idle_timeout_ms = 0
+"#;
+        let config: AgentConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.read_idle_timeout_duration(), None);
+    }
+
+    #[test]
+    fn agent_config_read_idle_timeout_custom() {
+        let toml_str = r#"
+agent_uuid = "550e8400-e29b-41d4-a716-446655440000"
+read_idle_timeout_ms = 30000
+"#;
+        let config: AgentConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(
+            config.read_idle_timeout_duration(),
+            Some(Duration::from_millis(30_000))
         );
     }
 

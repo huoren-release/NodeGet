@@ -11,6 +11,7 @@
 //! 支持热重载时整体替换。
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,10 +25,20 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{OnceCell, RwLock, broadcast};
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, Sleep, sleep, sleep_until, timeout};
 use tokio_tungstenite::connect_async_tls_with_config;
-use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
+use tokio_tungstenite::tungstenite::{Bytes, Message, Utf8Bytes};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
+
+/// 读空闲探测（Ping）发出后，等待任意入站帧（含 Pong）的宽限期
+const READ_IDLE_PING_GRACE: Duration = Duration::from_secs(10);
+/// 发送探测 Ping 的写超时：超过即认为写侧也不可用
+const READ_IDLE_PING_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// WebSocket 发送半边（`connection_manager` split 之后的 sink）
+type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+/// WebSocket 接收半边
+type WsRead = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
 
 /// Agent 结果类型
 pub type Result<T> = std::result::Result<T, NodegetError>;
@@ -63,11 +74,13 @@ static CONNECTION_POOL: OnceCell<RwLock<HashMap<String, Arc<ServerHandle>>>> =
 ///
 /// - `servers` - 服务器配置向量
 /// - `connect_timeout` - 每次 WebSocket 建连尝试的超时时间
+/// - `read_idle_timeout` - 读空闲超时（`None` 或 0 = 禁用读空闲看护）
 ///
 /// 返回各连接管理器任务的 `JoinHandle` 向量。
 pub async fn init_connections(
     servers: Vec<Server>,
     connect_timeout: Duration,
+    read_idle_timeout: Option<Duration>,
 ) -> Vec<JoinHandle<()>> {
     let mut map = HashMap::new();
     let mut handles = Vec::new();
@@ -89,6 +102,7 @@ pub async fn init_connections(
             uplink_rx,
             downlink_tx,
             connect_timeout,
+            read_idle_timeout,
         )));
     }
 
@@ -111,6 +125,118 @@ pub async fn init_connections(
     handles
 }
 
+/// 读空闲看护的下一步动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleAction {
+    /// 未到超时，或探测宽限期内：继续等
+    None,
+    /// 连续 `timeout` 无入站帧：发 Ping 探测链路
+    Probe,
+    /// 探测后宽限期内仍无任何入站帧：判定连接已被静默丢弃，应重连
+    GiveUp,
+}
+
+/// 读空闲看护：连续 `timeout` 收不到任何入站帧时判定链路可疑。
+///
+/// 中间设备（Cloudflare 等）可能在不发 FIN/RST 的情况下静默丢弃长连接：此时上行写入
+/// 仍"成功"（只进内核缓冲区），而 `ws_read.next()` 永远 Pending —— 旧逻辑只在读返回
+/// Err/None 时重连，于是进程在跑、面板却永久离线。
+///
+/// 为避免误杀"安静但健康"的连接，判死不直接做：先发 WS Ping 探测，宽限期
+/// （[`READ_IDLE_PING_GRACE`]）内仍收不到任何入站帧（含对端自动回的 Pong）才重连。
+/// `timeout` 为 `Duration::ZERO` 表示禁用（分支由调用方的 `if` 守卫关掉）。
+struct ReadIdle {
+    /// 最近一次收到任何入站帧的时刻
+    last_inbound: Instant,
+    /// 已发出探测 Ping 的时刻（`None` = 尚未探测）
+    ping_sent_at: Option<Instant>,
+    /// 下一次检查时刻：未探测时 = `last_inbound + timeout`，探测后 = `ping_sent_at + grace`
+    deadline: Pin<Box<Sleep>>,
+    /// 读空闲超时
+    timeout: Duration,
+}
+
+impl ReadIdle {
+    fn new(timeout: Option<Duration>) -> Self {
+        let timeout = timeout.unwrap_or_default();
+        let last_inbound = Instant::now();
+        Self {
+            last_inbound,
+            ping_sent_at: None,
+            deadline: Box::pin(sleep_until(last_inbound + timeout)),
+            timeout,
+        }
+    }
+
+    /// 收到任意入站帧（Text/Binary/Ping/Pong）：链路还活着，重置看护状态。
+    ///
+    /// 返回 `true` 表示这一帧结束了一次探测（此前发出了探测 Ping 且尚未收到回帧），
+    /// 供调用方记录"链路已恢复"。
+    fn on_frame(&mut self) -> bool {
+        let probed = self.ping_sent_at.take().is_some();
+        self.last_inbound = Instant::now();
+        if !self.timeout.is_zero() {
+            self.deadline
+                .as_mut()
+                .reset(self.last_inbound + self.timeout);
+        }
+        probed
+    }
+
+    /// 供 `select!` 等待的下一个检查点
+    async fn wait(&mut self) {
+        self.deadline.as_mut().await;
+    }
+
+    /// 给定时刻的下一步动作（纯判断；单测直接摆字段验证）
+    fn action(&self, now: Instant) -> IdleAction {
+        match self.ping_sent_at {
+            // 探测已发出：宽限期用尽仍无回帧
+            Some(sent_at) if now.duration_since(sent_at) >= READ_IDLE_PING_GRACE => {
+                IdleAction::GiveUp
+            }
+            // 未探测过：空闲达到超时才发起探测
+            None if now.duration_since(self.last_inbound) >= self.timeout => IdleAction::Probe,
+            // 其余情况（含探测宽限期内）都继续等
+            _ => IdleAction::None,
+        }
+    }
+
+    /// 检查点到期：发 Ping 探测，或判定连接已死。返回 `true` 表示应重连。
+    async fn on_deadline(&mut self, name: &str, ws: &mut WsSink) -> bool {
+        let now = Instant::now();
+        let idle_secs = now.duration_since(self.last_inbound).as_secs();
+        match self.action(now) {
+            IdleAction::Probe => {
+                warn!("[{name}] No inbound frame for {idle_secs}s, probing with Ping...");
+                match timeout(
+                    READ_IDLE_PING_WRITE_TIMEOUT,
+                    ws.send(Message::Ping(Bytes::new())),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        self.ping_sent_at = Some(now);
+                        self.deadline.as_mut().reset(now + READ_IDLE_PING_GRACE);
+                        false
+                    }
+                    other => {
+                        error!("[{name}] Probe Ping failed ({other:?}), reconnecting...");
+                        true
+                    }
+                }
+            }
+            IdleAction::GiveUp => {
+                error!(
+                    "[{name}] No inbound frame for {idle_secs}s and probe Ping unanswered, reconnecting..."
+                );
+                true
+            }
+            IdleAction::None => false,
+        }
+    }
+}
+
 /// 连接生命周期维护。
 ///
 /// 管理与单个 Server 的 WebSocket 连接，包括连接建立、UUID 校验、任务注册、消息转发和自动重连。
@@ -119,11 +245,13 @@ pub async fn init_connections(
 /// - `uplink_rx` - 上行消息接收器（Agent→Server 方向）
 /// - `downlink_tx` - 下行消息发送器（Server→Agent 方向）
 /// - `connect_timeout` - 每次 WebSocket 建连尝试的超时时间
+/// - `read_idle_timeout` - 读空闲超时（`None` 或 0 = 禁用读空闲看护）
 async fn connection_manager(
     server: Server,
     mut uplink_rx: broadcast::Receiver<Message>,
     downlink_tx: broadcast::Sender<Arc<serde_json::Value>>,
     connect_timeout: Duration,
+    read_idle_timeout: Option<Duration>,
 ) {
     let name = &server.name;
     let token = &server.token;
@@ -263,6 +391,10 @@ async fn connection_manager(
             None
         };
 
+        // 读空闲看护：连续 `read_idle_timeout` 无入站帧时探测/重连，细节见 `ReadIdle`
+        let read_idle_enabled = read_idle_timeout.is_some_and(|t| !t.is_zero());
+        let mut read_idle = ReadIdle::new(read_idle_timeout);
+
         loop {
             tokio::select! {
                 biased;
@@ -289,6 +421,9 @@ async fn connection_manager(
                 ws_msg_opt = ws_read.next() => {
                     match ws_msg_opt {
                         Some(Ok(msg)) => {
+                            if read_idle.on_frame() {
+                                info!("[{name}] Inbound traffic resumed after probe, link is alive");
+                            }
                             // 只处理 Text 帧：解析一次为 `serde_json::Value`，
                             // 包成 `Arc` 后广播，下游订阅者（错误检测、任务派发）
                             // 复用同一份 Value，避免每条消息被重复 from_str 解析。
@@ -327,6 +462,13 @@ async fn connection_manager(
                             warn!("[{name}] Server closed connection, reconnecting...");
                             break;
                         }
+                    }
+                }
+
+                // 读空闲看护（挪到 ws_read 之后：同轮有帧时以帧为准；无帧时照常被轮询，不会饿死）
+                () = read_idle.wait(), if read_idle_enabled => {
+                    if read_idle.on_deadline(name, &mut ws_write).await {
+                        break;
                     }
                 }
 
@@ -383,8 +525,8 @@ enum UuidVerification {
 async fn verify_server_uuid(
     name: &str,
     expected_uuid: &str,
-    ws_write: &mut SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
-    ws_read: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    ws_write: &mut WsSink,
+    ws_read: &mut WsRead,
 ) -> UuidVerification {
     let rpc = r#"{"jsonrpc":"2.0","id":1,"method":"nodeget-server_uuid","params":[]}"#;
     if let Err(e) = ws_write.send(Message::Text(Utf8Bytes::from(rpc))).await {
@@ -622,4 +764,45 @@ pub async fn subscribe_to(
         },
         |handle| Ok(handle.downlink_tx.subscribe()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IdleAction, ReadIdle};
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    const TIMEOUT: Duration = Duration::from_secs(90);
+
+    /// 直接摆字段问 `action()`，不必真等 90 秒
+    #[tokio::test]
+    async fn action_decides_probe_and_give_up() {
+        let mut idle = ReadIdle::new(Some(TIMEOUT));
+        let t0 = Instant::now();
+        idle.last_inbound = t0;
+        idle.ping_sent_at = None;
+
+        // 未到超时：等；到点：探测
+        assert_eq!(idle.action(t0 + Duration::from_secs(89)), IdleAction::None);
+        assert_eq!(idle.action(t0 + Duration::from_secs(90)), IdleAction::Probe);
+
+        // 探测已发出：宽限期内继续等，宽限期满判死
+        idle.ping_sent_at = Some(t0 + Duration::from_secs(90));
+        assert_eq!(idle.action(t0 + Duration::from_secs(99)), IdleAction::None);
+        assert_eq!(
+            idle.action(t0 + Duration::from_secs(100)),
+            IdleAction::GiveUp
+        );
+    }
+
+    #[tokio::test]
+    async fn frame_clears_probe_and_restarts_timeout() {
+        let mut idle = ReadIdle::new(Some(TIMEOUT));
+        idle.ping_sent_at = Some(Instant::now());
+        assert!(idle.on_frame(), "探测后的第一帧应报告已恢复");
+        assert!(idle.ping_sent_at.is_none(), "收到帧后应清空探测状态");
+        assert!(!idle.on_frame(), "非探测期间的帧不应重复报告");
+        let now = Instant::now();
+        assert_eq!(idle.action(now + Duration::from_secs(89)), IdleAction::None);
+    }
 }
