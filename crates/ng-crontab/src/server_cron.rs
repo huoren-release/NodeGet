@@ -140,6 +140,35 @@ pub fn init_crontab_worker() {
     });
 }
 
+/// 将有效的 `last_run_time` 换算成调度基准时刻。
+///
+/// - 从未运行过（`None`）或毫秒值无法解析：回退到 `now - 1s`，确保首次调度能触发。
+/// - 落在未来（晚于 `now`）：同样按 `now - 1s` 处理。系统时钟被 step 到未来时（例如
+///   开机时 RTC 未对时、随后被 NTP 拉回），`crontab.last_run_time` 会被写进未来值，
+///   而到期判定用的是 `schedule.after(last_run).next() <= now` —— 于是任务在真实时间
+///   追上那个未来值之前永远不会触发（2026-12-26 HK T1 因此停摆 7.7 小时）。
+fn schedule_base_time(effective_last: Option<i64>, now: DateTime<Utc>) -> DateTime<Utc> {
+    // 从未运行过的任务视为「1 秒前运行」，确保首次调度能触发
+    let just_ran = now - chrono::Duration::seconds(1);
+    let Some(t) = effective_last else {
+        return just_ran;
+    };
+    let Some(last_run) = Utc.timestamp_millis_opt(t).single() else {
+        warn!(target: "crontab", t, "Invalid last_run_time, treating as never run");
+        return just_ran;
+    };
+    if last_run > now {
+        warn!(
+            target: "crontab",
+            last_run_time = t,
+            now = now.timestamp_millis(),
+            "last_run_time is in the future (system clock stepped back?); treating as just ran"
+        );
+        return just_ran;
+    }
+    last_run
+}
+
 /// 计算调度器下次应唤醒的时刻（`tokio::time::Instant`）。
 ///
 /// 遍历所有已启用任务的最近触发点取 min；无任务或下次触发超过 60 秒时，
@@ -157,10 +186,7 @@ fn compute_next_deadline() -> tokio::time::Instant {
     let mut earliest: Option<DateTime<Utc>> = None;
     for entry in &jobs {
         let effective_last = cache.get_last_run_time(entry.model.id, entry.model.last_run_time);
-        let last_run = effective_last.map_or_else(
-            || now - chrono::Duration::seconds(1),
-            |t| Utc.timestamp_millis_opt(t).single().unwrap_or(now),
-        );
+        let last_run = schedule_base_time(effective_last, now);
         if let Some(next_run) = entry.schedule.after(&last_run).next() {
             earliest = Some(match earliest {
                 None => next_run,
@@ -206,19 +232,8 @@ async fn process_crontab() {
     for entry in &jobs {
         // 获取有效的 last_run_time：优先覆盖映射，回退到数据库值
         let effective_last = cache.get_last_run_time(entry.model.id, entry.model.last_run_time);
-        // 将毫秒时间戳转换为 DateTime，无效时间戳回退到 epoch
-        let last_run = effective_last.map_or_else(
-            // 从未运行过的任务视为"1 秒前运行"，确保首次调度能触发
-            || now - chrono::Duration::seconds(1),
-            |t| {
-                Utc.timestamp_millis_opt(t).single().unwrap_or_else(|| {
-                    warn!(target: "crontab", t, "Invalid last_run_time, treating as never run");
-                    Utc.timestamp_millis_opt(0)
-                        .single()
-                        .unwrap_or_else(Utc::now)
-                })
-            },
-        );
+        // 毫秒时间戳 -> 调度基准时刻（无效值/未来值都按「刚刚跑过」处理）
+        let last_run = schedule_base_time(effective_last, now);
 
         // 判断是否应触发：上次运行后是否存在 <= 当前时间的下一次触发点
         let should_run = entry
@@ -421,5 +436,44 @@ async fn run_js_worker_job(
             error = %e,
             "failed to save crontab_result for js_worker job"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::schedule_base_time;
+    use chrono::{TimeZone, Utc};
+
+    fn now() -> chrono::DateTime<Utc> {
+        Utc.timestamp_millis_opt(1_800_000_000_000)
+            .single()
+            .unwrap()
+    }
+
+    #[test]
+    fn schedule_base_time_never_ran() {
+        let base = schedule_base_time(None, now());
+        assert_eq!((now() - base).num_seconds(), 1);
+    }
+
+    #[test]
+    fn schedule_base_time_past_value_kept() {
+        let past = now().timestamp_millis() - 20_000;
+        let base = schedule_base_time(Some(past), now());
+        assert_eq!(base.timestamp_millis(), past);
+    }
+
+    #[test]
+    fn schedule_base_time_future_value_clamped() {
+        // 时钟被 step 到未来时写入的 last_run_time（+8h）必须按「刚刚跑过」处理
+        let future = now().timestamp_millis() + 8 * 3600 * 1000;
+        let base = schedule_base_time(Some(future), now());
+        assert_eq!((now() - base).num_seconds(), 1);
+    }
+
+    #[test]
+    fn schedule_base_time_invalid_value_falls_back() {
+        let base = schedule_base_time(Some(i64::MAX), now());
+        assert_eq!((now() - base).num_seconds(), 1);
     }
 }
