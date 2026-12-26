@@ -67,6 +67,12 @@ pub fn set_ntp_offset_ms(offset_ms: i64) {
     NTP_OFFSET_MS.store(offset_ms, Ordering::Relaxed);
 }
 
+/// 读取当前 NTP 偏移量（毫秒），供周期性刷新时对比新旧值。
+#[must_use]
+pub fn get_ntp_offset_ms() -> i64 {
+    NTP_OFFSET_MS.load(Ordering::Relaxed)
+}
+
 /// 获取经 NTP 校正后的本地时间戳（毫秒）。
 ///
 /// 1. 读取系统单调时间

@@ -153,10 +153,12 @@ async fn main() -> anyhow::Result<()> {
 
         info!("Starting nodeget-agent with config: {config:?}");
 
-        // 仅在首次启动时查询 NTP 时间偏移，避免热重载时覆盖已有偏移导致时间跳变
+        // 仅在首次启动时查询 NTP 时间偏移；之后由 ntp::watch_ntp_offset 在检测到系统时钟
+        // 跳变（开机后 systemd-timesyncd 首次对时等）或定期兜底时重取，避免冻结的偏移把
+        // 上报时间戳整体平移（面板表现为离线或时间戳落在未来）。
+        let ntp_server = config.ntp_server_or_default().to_owned();
         if NTP_INIT_DONE.get().is_none() {
-            let ntp_server = config.ntp_server_or_default();
-            let ntp_offset = ntp::fetch_ntp_offset(ntp_server).await;
+            let ntp_offset = ntp::fetch_ntp_offset(&ntp_server).await;
             info!("NTP time offset: {ntp_offset} ms");
             set_ntp_offset_ms(ntp_offset);
             let _ = NTP_INIT_DONE.set(true);
@@ -188,6 +190,7 @@ async fn main() -> anyhow::Result<()> {
         handles.push(tokio::spawn(handle_dynamic_monitoring_data_report()));
         handles.push(tokio::spawn(handle_error_message()));
         handles.push(tokio::spawn(handle_task()));
+        handles.push(tokio::spawn(ntp::watch_ntp_offset(ntp_server)));
 
         tokio::select! {
             biased;
